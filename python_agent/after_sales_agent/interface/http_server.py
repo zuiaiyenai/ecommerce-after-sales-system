@@ -1,15 +1,21 @@
 ﻿from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import asyncio
+from contextlib import asynccontextmanager, closing
 import hmac
 import json
 import logging
 import os
-import socket
 import threading
-from time import perf_counter
-from typing import Any
-from urllib.parse import parse_qs, urlparse
+from typing import Any, AsyncIterator, Callable
+
+from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import Response, StreamingResponse
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.requests import ClientDisconnect
+from starlette.types import ASGIApp, Receive, Scope, Send
+import uvicorn
 
 from after_sales_agent.config.environment import load_agent_env
 
@@ -77,109 +83,74 @@ KNOWLEDGE_PARSE_MAX_REQUEST_BYTES = max(
 AGENT_CORS_ALLOW_ORIGIN = os.getenv("AGENT_CORS_ALLOW_ORIGIN", "").strip()
 
 
-class RequestBodyReadError(ValueError):
-    def __init__(self, error: str, *, status: int = 400, max_bytes: int | None = None) -> None:
-        super().__init__(error)
-        self.error = error
-        self.status = status
-        self.max_bytes = max_bytes
+def json_response(payload: dict[str, Any], *, status: int = 200) -> Response:
+    return Response(
+        json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        status_code=status,
+        media_type="application/json; charset=utf-8",
+    )
 
 
-def read_http_request_body(headers: Any, stream: Any, *, max_bytes: int) -> bytes:
-    transfer_encodings = {
-        item.strip().lower()
-        for item in str(headers.get("Transfer-Encoding") or "").split(",")
-        if item.strip()
-    }
-    if "chunked" not in transfer_encodings:
-        raw_length = headers.get("Content-Length", "0")
-        try:
-            content_length = int(raw_length or "0")
-        except (TypeError, ValueError) as exc:
-            raise RequestBodyReadError("invalid_content_length") from exc
-        if content_length < 0:
-            raise RequestBodyReadError("invalid_content_length")
-        if content_length > max_bytes:
-            raise RequestBodyReadError("request_too_large", status=413, max_bytes=max_bytes)
-        body = stream.read(content_length)
-        if len(body) != content_length:
-            raise RequestBodyReadError("incomplete_request_body")
-        return body
+class AgentRequestMiddleware:
+    """Authenticate internal calls and hold a permit until the response ends."""
 
-    body = bytearray()
-    while True:
-        size_line = stream.readline(128)
-        if not size_line:
-            raise RequestBodyReadError("incomplete_chunked_body")
-        try:
-            chunk_size = int(size_line.split(b";", 1)[0].strip(), 16)
-        except ValueError as exc:
-            raise RequestBodyReadError("invalid_chunk_size") from exc
-        if chunk_size < 0:
-            raise RequestBodyReadError("invalid_chunk_size")
-        if chunk_size == 0:
-            while True:
-                trailer_line = stream.readline(8192)
-                if trailer_line in {b"", b"\r\n", b"\n"}:
-                    return bytes(body)
-        if len(body) + chunk_size > max_bytes:
-            raise RequestBodyReadError("request_too_large", status=413, max_bytes=max_bytes)
-        chunk = stream.read(chunk_size)
-        if len(chunk) != chunk_size:
-            raise RequestBodyReadError("incomplete_chunked_body")
-        body.extend(chunk)
-        if stream.read(2) != b"\r\n":
-            raise RequestBodyReadError("invalid_chunk_terminator")
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+        capacity = max(1, int(os.getenv("AGENT_MAX_CONCURRENT_REQUESTS", "2")))
+        self.request_gate = threading.BoundedSemaphore(capacity)
 
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
-def request_body_limit(path: str) -> int:
-    if urlparse(path).path == "/api/knowledge/parse":
-        return KNOWLEDGE_PARSE_MAX_REQUEST_BYTES
-    return AGENT_MAX_REQUEST_BYTES
+        headers = Headers(scope=scope)
+        trace_id = normalize_trace_id(headers.get("X-Trace-Id"))
+        scope.setdefault("state", {})["trace_id"] = trace_id
 
+        async def send_with_headers(message) -> None:
+            if message["type"] == "http.response.start":
+                response_headers = MutableHeaders(scope=message)
+                response_headers["X-Trace-Id"] = trace_id
+                if AGENT_CORS_ALLOW_ORIGIN:
+                    response_headers["Access-Control-Allow-Origin"] = AGENT_CORS_ALLOW_ORIGIN
+                    response_headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+                    response_headers["Access-Control-Allow-Headers"] = (
+                        "Content-Type, X-Agent-Internal-Token, Authorization"
+                    )
+            await send(message)
 
-class BoundedAgentHttpServer(ThreadingHTTPServer):
-    """Threaded server with an execution gate for slow LLM requests."""
-
-    daemon_threads = True
-
-    def __init__(self, server_address, request_handler_class, max_concurrent_requests: int) -> None:
-        super().__init__(server_address, request_handler_class)
-        self.max_concurrent_requests = max(1, max_concurrent_requests)
-        self._request_gate = threading.BoundedSemaphore(self.max_concurrent_requests)
-        self._inflight_lock = threading.Lock()
-        self._inflight = 0
-
-    @property
-    def inflight_requests(self) -> int:
-        with self._inflight_lock:
-            return self._inflight
-
-    def verify_request(self, request, client_address) -> bool:
-        if self._request_gate.acquire(blocking=False):
-            with self._inflight_lock:
-                self._inflight += 1
-            return True
-        payload = b'{"error":"agent_overloaded","message":"Agent service is busy; retry shortly."}'
-        try:
-            request.sendall(
-                b"HTTP/1.1 429 Too Many Requests\r\n"
-                b"Content-Type: application/json; charset=utf-8\r\n"
-                b"Retry-After: 1\r\n"
-                + f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("ascii")
-                + payload
+        if not self.request_gate.acquire(blocking=False):
+            response = json_response(
+                {"error": "agent_overloaded", "message": "Agent service is busy; retry shortly."},
+                status=429,
             )
-        except OSError:
-            pass
-        return False
+            response.headers["Retry-After"] = "1"
+            await response(scope, receive, send_with_headers)
+            return
 
-    def process_request_thread(self, request, client_address) -> None:
         try:
-            super().process_request_thread(request, client_address)
+            with bind_trace_id(trace_id):
+                if scope["method"] == "OPTIONS":
+                    await Response(status_code=204)(scope, receive, send_with_headers)
+                    return
+                if (scope["method"], scope["path"]) != ("GET", "/api/health"):
+                    if not AGENT_INTERNAL_TOKEN:
+                        response = json_response(
+                            {"error": "agent_auth_not_configured",
+                             "message": "Agent internal authentication is not configured."},
+                            status=503,
+                        )
+                        await response(scope, receive, send_with_headers)
+                        return
+                    if not is_valid_internal_token(resolve_internal_request_token(headers)):
+                        await json_response({"error": "unauthorized"}, status=401)(
+                            scope, receive, send_with_headers
+                        )
+                        return
+                await self.app(scope, receive, send_with_headers)
         finally:
-            with self._inflight_lock:
-                self._inflight -= 1
-            self._request_gate.release()
+            self.request_gate.release()
 
 
 def _safe_int(value: Any) -> int | None:
@@ -230,204 +201,63 @@ def fallback_image_review(exc: Exception) -> ImageReviewResult:
     )
 
 
-class AgentApiHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        if self.path == "/api/health":
-            self._send_json({"ok": True})
-            return
-        if not self._ensure_internal_authorized():
-            return
-        if self.path.startswith("/api/traces"):
-            self._send_json({"items": list(TRACE_HISTORY)})
-            return
-        if self.path.startswith("/api/metrics/prometheus"):
-            self._send_prometheus()
-            return
-        if self.path.startswith("/api/metrics"):
-            self._send_json(AGENT_RUNTIME_METRICS.snapshot())
-            return
-        if self.path.startswith("/api/knowledge/documents"):
-            self._handle_knowledge_documents()
-            return
-        self._send_json({"error": "not_found"}, status=404)
-
-    def do_POST(self) -> None:
-        with bind_trace_id(self._trace_id()):
-            self._do_post_traced()
-
-    def _do_post_traced(self) -> None:
-        if not self._ensure_internal_authorized():
-            return
-        try:
-            self._raw_request_body = read_http_request_body(
-                self.headers,
-                self.rfile,
-                max_bytes=request_body_limit(self.path),
-            )
-        except RequestBodyReadError as exc:
-            error = exc.error
-            if error == "request_too_large" and urlparse(self.path).path == "/api/knowledge/parse":
-                error = "FILE_TOO_LARGE"
-            payload: dict[str, Any] = {"error": error}
-            if exc.max_bytes is not None:
-                payload["max_bytes"] = exc.max_bytes
-            self._send_json(payload, status=exc.status)
-            return
-        if self.path == "/api/chat":
-            self._handle_chat()
-            return
-        if self.path == "/api/chat/stream":
-            self._handle_chat_stream()
-            return
-        if self.path == "/api/analyze/emotion":
-            self._handle_analyze_emotion()
-            return
-        if self.path == "/api/review-images":
-            self._handle_review_images()
-            return
-        if self.path == "/api/knowledge/retrieve":
-            self._handle_knowledge_retrieve()
-            return
-        if self.path == "/api/knowledge/parse":
-            self._handle_knowledge_parse()
-            return
-        if self.path == "/api/knowledge/reindex":
-            self._handle_knowledge_reindex()
-            return
-        if self.path == "/api/embeddings":
-            self._handle_generate_embeddings()
-            return
-        self._send_json({"error": "not_found"}, status=404)
-
-    def do_OPTIONS(self) -> None:
-        self.send_response(204)
-        self._send_cors_headers()
-        self.end_headers()
-
-    def log_message(self, format: str, *args: Any) -> None:
-        return
+class AgentApiRequest:
+    def __init__(self, trace_id: str, body: bytes) -> None:
+        self.trace_id = trace_id
+        self.body = body
 
     def _read_json_body(self) -> dict[str, Any]:
-        raw_body = getattr(self, "_raw_request_body", None)
-        if raw_body is None:
-            raw_body = read_http_request_body(self.headers, self.rfile, max_bytes=request_body_limit(self.path))
-        body = raw_body.decode("utf-8")
-        return json.loads(body or "{}")
+        return json.loads(self.body.decode("utf-8") or "{}")
 
-    def _trace_id(self) -> str:
-        trace_id = getattr(self, "_request_trace_id", None)
-        if trace_id:
-            return trace_id
-        trace_id = normalize_trace_id(self.headers.get("X-Trace-Id"))
-        self._request_trace_id = trace_id
-        return trace_id
-
-    def _ensure_internal_authorized(self) -> bool:
-        if not AGENT_INTERNAL_TOKEN:
-            self._send_json(
-                {"error": "agent_auth_not_configured", "message": "Agent internal authentication is not configured."},
-                status=503,
-            )
-            return False
-        if not is_valid_internal_token(resolve_internal_request_token(self.headers)):
-            self._send_json({"error": "unauthorized"}, status=401)
-            return False
-        return True
-
-    def _send_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
-        content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self._send_cors_headers()
-        self.send_header("X-Trace-Id", self._trace_id())
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(content)))
-        self.end_headers()
-        try:
-            self.wfile.write(content)
-        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, socket.error):
-            return
-
-    def _send_prometheus(self) -> None:
-        content, content_type = AGENT_RUNTIME_METRICS.prometheus_payload()
-        self.send_response(200)
-        self.send_header("X-Trace-Id", self._trace_id())
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(content)))
-        self.end_headers()
-        try:
-            self.wfile.write(content)
-        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, socket.error):
-            return
-
-    def _send_cors_headers(self) -> None:
-        if not AGENT_CORS_ALLOW_ORIGIN:
-            return
-        self.send_header("Access-Control-Allow-Origin", AGENT_CORS_ALLOW_ORIGIN)
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Agent-Internal-Token, Authorization")
-
-    def _write_sse(self, event: dict[str, Any]) -> None:
-        event_name = str(event.get("event") or "message")
-        data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
-        self.wfile.write(f"event: {event_name}\ndata: {data}\n\n".encode("utf-8"))
-        self.wfile.flush()
-
-    def _handle_chat_stream(self) -> None:
-        trace = TraceRecorder(request_type="chat_stream", trace_id=self._trace_id())
+    def chat_stream(self) -> Response:
+        trace = TraceRecorder(request_type="chat_stream", trace_id=self.trace_id)
         with trace.step("read_request_body"):
             data = self._read_json_body()
         message = str(data.get("message") or "").strip()
         if not message:
-            self._send_json({"error": "message_required"}, status=400)
             trace.set_meta(error="message_required")
             record_trace_event(trace, path="/api/chat/stream")
-            return
-        history = tuple(build_recent_history_payload(data.get("recent_history")))
+            return json_response({"error": "message_required"}, status=400)
         request = StreamingChatRequest(
             message=message,
-            recent_history=history,
+            recent_history=tuple(build_recent_history_payload(data.get("recent_history"))),
             request_id=str(data.get("request_id") or ""),
             session_id=str(data.get("session_id") or "") or None,
             user_id=str(data.get("user_id") or "") or None,
             payload=build_chat_entry_payload(data),
         )
-        self.send_response(200)
-        self._send_cors_headers()
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("X-Trace-Id", self._trace_id())
-        self.send_header("Cache-Control", "no-cache, no-transform")
-        self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Connection", "close")
-        self.end_headers()
+        return StreamingResponse(
+            self._stream_events(request, trace, order_id=str(data.get("order_id") or "")),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+        )
+
+    async def _stream_events(
+        self, request: StreamingChatRequest, trace: TraceRecorder, *, order_id: str
+    ) -> AsyncIterator[bytes]:
         try:
-            with trace.step("agentic_rag_chat"):
-                for event in STREAMING_CHAT_SERVICE.stream(
-                    request,
-                    trace_recorder=trace,
-                ):
-                    self._write_sse(event)
-        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, socket.error):
+            with trace.step("agentic_rag_chat"), closing(
+                STREAMING_CHAT_SERVICE.stream(request, trace_recorder=trace)
+            ) as events:
+                while (event := await run_in_threadpool(next, events, None)) is not None:
+                    yield encode_sse(event)
+        except (asyncio.CancelledError, GeneratorExit):
             trace.set_meta(outcome="client_disconnected")
-            logging.getLogger("api_server.stream").info("stream_client_disconnected request_id=%s", request.request_id)
+            raise
         except Exception as exc:
             trace.set_meta(outcome="error", error=exc.__class__.__name__)
             logging.getLogger("api_server.stream").exception("stream_failed request_id=%s", request.request_id)
-            try:
-                self._write_sse({"event": "error", "requestId": request.request_id, "error": exc.__class__.__name__, "message": "模型流式响应暂时不可用"})
-            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, socket.error):
-                pass
+            yield encode_sse({
+                "event": "error", "requestId": request.request_id, "error": exc.__class__.__name__,
+                "message": "模型流式响应暂时不可用",
+            })
         finally:
             if "outcome" not in trace.meta:
                 trace.set_meta(outcome="completed")
-            record_trace_event(
-                trace,
-                path="/api/chat/stream",
-                order_id=str(data.get("order_id") or ""),
-            )
-            self.close_connection = True
+            record_trace_event(trace, path="/api/chat/stream", order_id=order_id)
 
-    def _handle_chat(self) -> None:
-        trace = TraceRecorder(request_type="chat", trace_id=self._trace_id())
+    def chat(self) -> Response:
+        trace = TraceRecorder(request_type="chat", trace_id=self.trace_id)
         with trace.step("read_request_body"):
             data = self._read_json_body()
 
@@ -461,7 +291,7 @@ class AgentApiHandler(BaseHTTPRequestHandler):
                 error=exc.__class__.__name__,
                 error_message=str(exc),
             )
-            self._send_json(
+            response = json_response(
                 {
                     "error": "agent_runtime_error",
                     "message": str(exc),
@@ -476,7 +306,7 @@ class AgentApiHandler(BaseHTTPRequestHandler):
                 order_id=str(data.get("order_id") or ""),
                 reply_preview=str(exc),
             )
-            return
+            return response
 
         payload = {
             "assistant_reply": result.get("assistant_reply") or "",
@@ -506,7 +336,6 @@ class AgentApiHandler(BaseHTTPRequestHandler):
                          payload["session_mode"],
                          payload["assistant_reply"][:150],
                          payload["evidence_needed"])
-        self._send_json(payload)
         record_trace_event(
             trace,
             path="/api/chat",
@@ -514,10 +343,10 @@ class AgentApiHandler(BaseHTTPRequestHandler):
             session_id=_safe_int((result.get("persistence") or {}).get("session_id")),
             reply_preview=payload["assistant_reply"],
         )
-        return
+        return json_response(payload)
 
-    def _handle_review_images(self) -> None:
-        trace = TraceRecorder(request_type="review_images", trace_id=self._trace_id())
+    def review_images(self) -> Response:
+        trace = TraceRecorder(request_type="review_images", trace_id=self.trace_id)
         with trace.step("read_request_body"):
             data = self._read_json_body()
 
@@ -537,7 +366,7 @@ class AgentApiHandler(BaseHTTPRequestHandler):
         finally:
             VISION_SERVICE.bind_trace(None)
 
-        self._send_json(
+        response = json_response(
             {
                 "image_review": serialize_image_review(image_review),
                 "trace": trace.to_dict(),
@@ -548,9 +377,10 @@ class AgentApiHandler(BaseHTTPRequestHandler):
             path="/api/review-images",
             reply_preview=image_review.summary if image_review else "",
         )
+        return response
 
-    def _handle_analyze_emotion(self) -> None:
-        trace = TraceRecorder(request_type="analyze_emotion", trace_id=self._trace_id())
+    def analyze_emotion(self) -> Response:
+        trace = TraceRecorder(request_type="analyze_emotion", trace_id=self.trace_id)
         with trace.step("read_request_body"):
             data = self._read_json_body()
 
@@ -564,7 +394,6 @@ class AgentApiHandler(BaseHTTPRequestHandler):
             "reply_tone": emotion_context.get("reply_tone") if emotion_context else None,
             "trace": trace.to_dict(),
         }
-        self._send_json(payload)
         record_trace_event(
             trace,
             path="/api/analyze/emotion",
@@ -573,13 +402,15 @@ class AgentApiHandler(BaseHTTPRequestHandler):
             reply_preview=str(payload["emotion_label"] or ""),
         )
 
-    def _handle_knowledge_retrieve(self) -> None:
-        data = self._read_json_body()
-        self._send_json(KNOWLEDGE_ADMIN_SERVICE.retrieve(data))
+        return json_response(payload)
 
-    def _handle_knowledge_parse(self) -> None:
+    def knowledge_retrieve(self) -> Response:
+        data = self._read_json_body()
+        return json_response(KNOWLEDGE_ADMIN_SERVICE.retrieve(data))
+
+    def knowledge_parse(self) -> Response:
         try:
-            self._send_json(KNOWLEDGE_ADMIN_SERVICE.parse_document(self._read_json_body()))
+            return json_response(KNOWLEDGE_ADMIN_SERVICE.parse_document(self._read_json_body()))
         except KnowledgeParseError as exc:
             error = str(exc)
             statuses = {
@@ -590,73 +421,145 @@ class AgentApiHandler(BaseHTTPRequestHandler):
                 "DOCUMENT_CONTENT_EMPTY": 422,
                 "DOCUMENT_CHUNKING_FAILED": 422,
             }
-            self._send_json({"error": error if error in statuses else "FILE_DECODE_FAILED"}, status=statuses.get(error, 422))
+            return json_response({"error": error if error in statuses else "FILE_DECODE_FAILED"}, status=statuses.get(error, 422))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            self._send_json({"error": "FILE_DECODE_FAILED"}, status=422)
+            return json_response({"error": "FILE_DECODE_FAILED"}, status=422)
         except Exception:
             logging.getLogger("api_server.knowledge_parse").exception("knowledge parse failed")
-            self._send_json({"error": "knowledge_parse_failed"}, status=500)
+            return json_response({"error": "knowledge_parse_failed"}, status=500)
 
-    def _handle_knowledge_reindex(self) -> None:
+    def knowledge_reindex(self) -> Response:
         try:
-            self._send_json(KNOWLEDGE_ADMIN_SERVICE.reindex())
+            return json_response(KNOWLEDGE_ADMIN_SERVICE.reindex())
         except Exception as exc:
-            self._send_json(
+            return json_response(
                 {"ok": False, "error": exc.__class__.__name__, "message": str(exc)},
                 status=503,
             )
 
-    def _handle_generate_embeddings(self) -> None:
+    def generate_embeddings(self) -> Response:
         """生成文本embeddings"""
         try:
             data = self._read_json_body()
             chunks = data.get("chunks", [])
-            self._send_json(KNOWLEDGE_ADMIN_SERVICE.generate_embeddings(chunks))
+            return json_response(KNOWLEDGE_ADMIN_SERVICE.generate_embeddings(chunks))
         except ValueError as exc:
-            self._send_json({"error": str(exc)}, status=400)
+            return json_response({"error": str(exc)}, status=400)
         except Exception as exc:
-            self._send_json(
+            return json_response(
                 {"ok": False, "error": exc.__class__.__name__, "message": str(exc)},
                 status=500,
             )
 
-    def _handle_knowledge_documents(self) -> None:
-        parsed = urlparse(self.path)
-        params = parse_qs(parsed.query)
-        limit = max(1, min(int((params.get("limit") or ["50"])[0]), 200))
-        try:
-            self._send_json(KNOWLEDGE_ADMIN_SERVICE.list_documents(limit=limit))
-        except RuntimeError as exc:
-            message = str(exc)
-            error = "pgvector_error"
-            if message.startswith("pg_dependency_missing:"):
-                error = "pg_dependency_missing"
-                message = message.removeprefix("pg_dependency_missing:").strip()
-            elif message.startswith("pgvector_error:"):
-                message = message.removeprefix("pgvector_error:").strip()
-            self._send_json({"error": error, "message": message}, status=503)
-            return
+def encode_sse(event: dict[str, Any]) -> bytes:
+    event_name = str(event.get("event") or "message")
+    data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+    return f"event: {event_name}\ndata: {data}\n\n".encode("utf-8")
+
 
 def close_application_resources() -> None:
     LLM_CLIENTS.close()
     RERANKER_CLIENTS.close()
 
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    threading.Thread(target=MODEL_PREWARM_SERVICE.prewarm, name="agent-model-prewarm", daemon=True).start()
+    try:
+        yield
+    finally:
+        close_application_resources()
+
+
+app = FastAPI(
+    lifespan=lifespan, redirect_slashes=False, docs_url=None, redoc_url=None, openapi_url=None,
+)
+app.add_middleware(AgentRequestMiddleware)
+
+
+@app.exception_handler(404)
+async def not_found(_request: Request, _exception: Exception) -> Response:
+    return json_response({"error": "not_found"}, status=404)
+
+
+@app.get("/api/health")
+def health() -> dict[str, bool]:
+    return {"ok": True}
+
+
+@app.get("/api/traces")
+def traces() -> Response:
+    return json_response({"items": list(TRACE_HISTORY)})
+
+
+@app.get("/api/metrics")
+def metrics() -> Response:
+    return json_response(AGENT_RUNTIME_METRICS.snapshot())
+
+
+@app.get("/api/metrics/prometheus")
+def prometheus_metrics() -> Response:
+    content, content_type = AGENT_RUNTIME_METRICS.prometheus_payload()
+    return Response(content, headers={"Content-Type": content_type})
+
+
+@app.get("/api/knowledge/documents")
+def knowledge_documents(limit: int = 50) -> Response:
+    limit = max(1, min(limit, 200))
+    try:
+        return json_response(KNOWLEDGE_ADMIN_SERVICE.list_documents(limit=limit))
+    except RuntimeError as exc:
+        message = str(exc)
+        error = "pgvector_error"
+        if message.startswith("pg_dependency_missing:"):
+            error = "pg_dependency_missing"
+            message = message.removeprefix("pg_dependency_missing:").strip()
+        elif message.startswith("pgvector_error:"):
+            message = message.removeprefix("pgvector_error:").strip()
+        return json_response({"error": error, "message": message}, status=503)
+
+
+def post_endpoint(handler: Callable[[AgentApiRequest], Response], *, knowledge_parse: bool):
+    async def endpoint(request: Request) -> Response:
+        max_bytes = KNOWLEDGE_PARSE_MAX_REQUEST_BYTES if knowledge_parse else AGENT_MAX_REQUEST_BYTES
+        body = bytearray()
+        try:
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > max_bytes:
+                    error = "FILE_TOO_LARGE" if knowledge_parse else "request_too_large"
+                    return json_response({"error": error, "max_bytes": max_bytes}, status=413)
+                body.extend(chunk)
+        except ClientDisconnect:
+            return json_response({"error": "incomplete_request_body"}, status=400)
+
+        try:
+            return await run_in_threadpool(handler, AgentApiRequest(request.state.trace_id, bytes(body)))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return json_response({"error": "invalid_json"}, status=400)
+
+    return endpoint
+
+
+for path, handler in (
+    ("/api/chat", AgentApiRequest.chat),
+    ("/api/chat/stream", AgentApiRequest.chat_stream),
+    ("/api/analyze/emotion", AgentApiRequest.analyze_emotion),
+    ("/api/review-images", AgentApiRequest.review_images),
+    ("/api/knowledge/retrieve", AgentApiRequest.knowledge_retrieve),
+    ("/api/knowledge/parse", AgentApiRequest.knowledge_parse),
+    ("/api/knowledge/reindex", AgentApiRequest.knowledge_reindex),
+    ("/api/embeddings", AgentApiRequest.generate_embeddings),
+):
+    app.add_api_route(
+        path, post_endpoint(handler, knowledge_parse=path == "/api/knowledge/parse"),
+        methods=["POST"], name=handler.__name__,
+    )
+
+
 def main() -> None:
-    started_at = perf_counter()
     host = os.getenv("AGENT_HOST", "127.0.0.1")
     port = int(os.getenv("AGENT_PORT", "8000"))
-    max_concurrent_requests = int(os.getenv("AGENT_MAX_CONCURRENT_REQUESTS", "2"))
-    server = BoundedAgentHttpServer((host, port), AgentApiHandler, max_concurrent_requests)
-    threading.Thread(target=MODEL_PREWARM_SERVICE.prewarm, name="agent-model-prewarm", daemon=True).start()
-    print(f"Agent API running at http://{host}:{port}/api ({int((perf_counter() - started_at) * 1000)}ms)")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
-        close_application_resources()
+    uvicorn.run(app, host=host, port=port, workers=1, server_header=False)
 
 
 if __name__ == "__main__":

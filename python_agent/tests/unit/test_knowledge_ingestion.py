@@ -5,6 +5,7 @@ import io
 import json
 
 import pytest
+from fastapi.testclient import TestClient
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
@@ -103,18 +104,10 @@ def _oversized_table_content() -> bytes:
 
 
 def _invoke_parse_route(monkeypatch: pytest.MonkeyPatch, payload: dict[str, object], token: str | None) -> list[tuple[dict[str, object], int]]:
-    body = json.dumps(payload).encode("utf-8")
-    handler = object.__new__(http_server.AgentApiHandler)
-    handler.path = "/api/knowledge/parse"
-    handler.headers = {"Content-Length": str(len(body))}
-    if token is not None:
-        handler.headers["X-Agent-Internal-Token"] = token
-    handler.rfile = io.BytesIO(body)
-    sent: list[tuple[dict[str, object], int]] = []
-    handler._send_json = lambda value, *, status=200: sent.append((value, status))
     monkeypatch.setattr(http_server, "AGENT_INTERNAL_TOKEN", "knowledge-token")
-    handler.do_POST()
-    return sent
+    headers = {"X-Agent-Internal-Token": token} if token is not None else {}
+    response = TestClient(http_server.app).post("/api/knowledge/parse", json=payload, headers=headers)
+    return [(response.json(), response.status_code)]
 
 
 def _invoke_post_route(
@@ -125,20 +118,13 @@ def _invoke_post_route(
     general_limit: int,
     knowledge_parse_limit: int,
 ) -> list[tuple[dict[str, object], int]]:
-    handler = object.__new__(http_server.AgentApiHandler)
-    handler.path = path
-    handler.headers = {
-        "Content-Length": str(len(body)),
-        "X-Agent-Internal-Token": "knowledge-token",
-    }
-    handler.rfile = io.BytesIO(body)
-    sent: list[tuple[dict[str, object], int]] = []
-    handler._send_json = lambda value, *, status=200: sent.append((value, status))
     monkeypatch.setattr(http_server, "AGENT_INTERNAL_TOKEN", "knowledge-token")
     monkeypatch.setattr(http_server, "AGENT_MAX_REQUEST_BYTES", general_limit)
     monkeypatch.setattr(http_server, "KNOWLEDGE_PARSE_MAX_REQUEST_BYTES", knowledge_parse_limit)
-    handler.do_POST()
-    return sent
+    response = TestClient(http_server.app).post(
+        path, content=body, headers={"X-Agent-Internal-Token": "knowledge-token"},
+    )
+    return [(response.json(), response.status_code)]
 
 
 class _FakeIngestionService:

@@ -198,6 +198,8 @@ Agent 启动后会异步预热文本和情绪模型，并用 `OLLAMA_KEEP_ALIVE`
 
 ## 启动方式
 
+Agent 的内部 HTTP 接口由 FastAPI 提供，使用 Uvicorn 启动。在 PyCharm 中打开 `python_agent`，将解释器设为仓库根目录的 `.venv\Scripts\python.exe`，然后运行 `api_server.py`，工作目录设为 `python_agent`。服务启动后可访问 `http://127.0.0.1:8000/api/health` 检查。
+
 在当前仓库根目录执行：
 
 ```powershell

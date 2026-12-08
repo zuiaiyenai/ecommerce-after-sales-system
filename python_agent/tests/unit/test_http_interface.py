@@ -1,53 +1,58 @@
 from __future__ import annotations
 
-from io import BytesIO
 import unittest
 from unittest.mock import patch
 
 from after_sales_agent.interface import http_server
-from after_sales_agent.interface.http_server import RequestBodyReadError, read_http_request_body
+from fastapi.testclient import TestClient
 from after_sales_agent.application.streaming_chat_service import (
     StreamingChatRequest,
     StreamingChatService,
 )
 
 
-class HttpRequestBodyTest(unittest.TestCase):
-    def test_reads_content_length_request_body(self) -> None:
-        payload = b'{"chunks":["refund policy"]}'
+def test_chunked_body_reaches_agent_and_respects_request_limit(monkeypatch):
+    monkeypatch.setattr(http_server, "AGENT_INTERNAL_TOKEN", "test-token")
+    monkeypatch.setattr(http_server, "AGENT_MAX_REQUEST_BYTES", 20)
+    headers = {"X-Agent-Internal-Token": "test-token"}
+    with patch.object(http_server.KNOWLEDGE_ADMIN_SERVICE, "generate_embeddings", return_value={}) as embed:
+        client = TestClient(http_server.app)
+        response = client.post("/api/embeddings", content=iter([b'{"chunks":', b'["text"]}']), headers=headers)
+        assert response.status_code == 200
+        embed.assert_called_once_with(["text"])
+        response = client.post("/api/embeddings", content=iter([b" " * 11, b" " * 10]), headers=headers)
+        assert response.status_code == 413
+        assert response.json() == {"error": "request_too_large", "max_bytes": 20}
+        assert embed.call_count == 1
 
-        body = read_http_request_body(
-            {"Content-Length": str(len(payload))},
-            BytesIO(payload),
-            max_bytes=1024,
-        )
 
-        self.assertEqual(payload, body)
+def test_health_is_public_and_agent_endpoints_require_token(monkeypatch):
+    monkeypatch.setattr(http_server, "AGENT_INTERNAL_TOKEN", "test-token")
+    client = TestClient(http_server.app)
+    assert client.get("/api/health").json() == {"ok": True}
+    assert client.post("/api/chat", json={"message": "test"}).status_code == 401
+    assert client.get("/api/metrics", headers={"Authorization": "Bearer test-token"}).status_code == 200
 
-    def test_reads_chunked_request_body_used_by_spring_rest_template(self) -> None:
-        raw = b'7\r\n{"chunk\r\nA\r\ns":["text"\r\n2\r\n]}\r\n0\r\n\r\n'
 
-        body = read_http_request_body(
-            {"Transfer-Encoding": "chunked"},
-            BytesIO(raw),
-            max_bytes=1024,
-        )
+def test_chat_stream_preserves_sse_frames_and_trace_id(monkeypatch):
+    monkeypatch.setattr(http_server, "AGENT_INTERNAL_TOKEN", "test-token")
+    monkeypatch.setattr(http_server, "STREAMING_CHAT_SERVICE", StreamingChatService(FakeChatService()))
+    trace_id = "2" * 32
+    response = TestClient(http_server.app).post(
+        "/api/chat/stream",
+        json={"message": "hello", "request_id": "r1"},
+        headers={"X-Agent-Internal-Token": "test-token", "X-Trace-Id": trace_id},
+    )
+    assert response.status_code == 200
+    assert response.headers["x-trace-id"] == trace_id
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert [line for line in response.text.splitlines() if line.startswith("event:")] == [
+        "event: start", "event: token", "event: finish", "event: done",
+    ]
+    assert "你好" in response.text
 
-        self.assertEqual(b'{"chunks":["text"]}', body)
 
-    def test_rejects_chunked_body_over_the_request_limit(self) -> None:
-        raw = b'5\r\n12345\r\n0\r\n\r\n'
-
-        with self.assertRaises(RequestBodyReadError) as context:
-            read_http_request_body(
-                {"Transfer-Encoding": "chunked"},
-                BytesIO(raw),
-                max_bytes=4,
-            )
-
-        self.assertEqual("request_too_large", context.exception.error)
-        self.assertEqual(413, context.exception.status)
-
+class ApplicationShutdownTest(unittest.TestCase):
     def test_application_shutdown_explicitly_closes_shared_clients_once(self) -> None:
         with patch.object(http_server.LLM_CLIENTS, "close") as close_llm, patch.object(
             http_server.RERANKER_CLIENTS, "close"
