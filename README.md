@@ -578,7 +578,7 @@ stateDiagram-v2
 
 ```powershell
 docker compose --profile local-ai up -d --build
-.\scripts\ensure-ollama-models.ps1
+python .\python_agent\local_setup.py ensure-ollama-models
 docker compose ps
 ```
 

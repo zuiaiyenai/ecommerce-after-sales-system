@@ -325,7 +325,7 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8080/api/actuator/health
 Agent 健康后运行：
 
 ```powershell
-.\python_agent\setup_knowledge_base.ps1
+python .\python_agent\local_setup.py setup-knowledge-base
 ```
 
 该脚本调用 Agent 的受保护 reindex API。服务会先生成全部 Embedding，再锁定并校验源文档版本，最后替换对应发布 chunk；不会使用旧脚本的“先清空后逐批生成”流程。
