@@ -1,17 +1,16 @@
-# Ecommerce After-Sales System
+# 电商售后智能客服系统
 
-面向电商售后场景的智能客服与工单协同系统。项目覆盖用户咨询、售后申请、凭证审核、知识检索、AI 辅助决策、人工接管、商家运营和链路监控，并通过 Java 业务内核、Python LangGraph Agent、事件驱动架构与分层 RAG 保证业务状态可控、AI 结论可解释、分布式失败可恢复。
+用户说「耳机左耳无声，可以退货吗？」系统需要查订单和商家政策，还要判断现有凭证能否说明故障。对于一张外观照片无法证实的问题，客服可以请用户补充凭证，或转交人工处理。
 
-技术链路：Vue → Spring Boot → MySQL / Redis / Kafka → Python AI Agent → PostgreSQL + pgvector → Ollama / Embedding / Reranker / Vision。
+[小程序界面](docs/demo/FRONTEND_SHOWCASE.md) · [系统架构与数据流](docs/architecture/SYSTEM_ARCHITECTURE.md) · [首次启动](docs/STARTUP_GUIDE.md) · [五分钟演示](docs/DEMO_SCRIPT_5MIN.md)
 
-项目导航：
+| 提交售后申请 | 咨询与人工接管 | 跟踪审核进度 |
+| :---: | :---: | :---: |
+| ![选择售后原因、描述问题并上传凭证](docs/demo/screenshots/03-after-sale-apply.png) | ![客服核对退货条件并转接人工](docs/demo/screenshots/05-chat-consult.png) | ![耳机订单的售后进度显示审核中](docs/demo/screenshots/07-after-sale-detail.png) |
 
-- [微信小程序前端展示](docs/demo/FRONTEND_SHOWCASE.md)
-- [系统架构与数据流](docs/architecture/SYSTEM_ARCHITECTURE.md)
-- [首次启动指南](docs/STARTUP_GUIDE.md)
-- [5 分钟面试演示](docs/DEMO_SCRIPT_5MIN.md)
-- [技术面试讲解](docs/INTERVIEW_GUIDE.md)
-- [Java + AI 简历素材](docs/RESUME_BULLETS.md)
+以上截图来自微信开发者工具，演示版本为 `b784af9`。
+
+**谁决定工单的下一步？** Python Agent 用 LangGraph 组织规则检索和凭证分析，给出处理建议。Spring Boot 校验权限、业务规则和工单状态，执行允许的操作并写入 MySQL。异步审核通过事务 Outbox 与 Kafka 传递事件。
 
 ## 项目亮点
 
@@ -619,3 +618,8 @@ docker compose ps
 - 本仓库基于 [yyx758/ecommerce-after-sales-system](https://github.com/yyx758/ecommerce-after-sales-system) 进行二次开发；本版本新增和完善的能力见 `docs/CHANGELOG_MY_VERSION.md`。
 - 上游仓库与当前代码树均未提供 `LICENSE` 或 `NOTICE`，因此本仓库不自行添加 MIT、Apache-2.0 等许可证，也不宣称完全原创或已经取得第三方代码的再许可权。公开可见不等于授予复制、修改或再分发许可；后续采用开源许可证前需由权利人确认代码来源和授权范围。
 - 用户端默认使用微信开发者工具的 `touristappid`。真机调试或发布前必须替换为自己的小程序 AppID；页面不展示未经核验的电话、备案号或协议链接。
+
+## 延伸阅读
+
+- [技术面试讲解](docs/INTERVIEW_GUIDE.md)
+- [Java + AI 简历素材](docs/RESUME_BULLETS.md)
