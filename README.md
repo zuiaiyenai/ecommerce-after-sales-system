@@ -384,11 +384,11 @@ sequenceDiagram
     Java->>MySQL: 同一事务写入工单、消息、会话快照、Outbox
     Java-->>User: 立即返回工单已创建
 
-    loop 定时发布 NEW / FAILED
-        Outbox->>MySQL: 查询待发布事件
-        Outbox->>Kafka: 以 event_id 为 Key 发布
+    loop 定时扫描到期事件
+        Outbox->>MySQL: 短事务领取事件并提交 PUBLISHING 租约
+        Outbox->>Kafka: 事务外以 review_request_id 为 Key 发布
         Kafka-->>Outbox: 发布确认
-        Outbox->>MySQL: 标记 PUBLISHED
+        Outbox->>MySQL: 仅持有有效租约的发布者可标记 PUBLISHED
     end
 
     Kafka->>Agent: after_sales.review.request
@@ -425,11 +425,12 @@ sequenceDiagram
 ```mermaid
 stateDiagram-v2
     [*] --> NEW: 事务写入 Outbox
-    NEW --> PUBLISHED: Kafka 发布成功
-    NEW --> FAILED: 发布失败
-    FAILED --> PUBLISHED: 有限重试成功
-    FAILED --> DEAD: 超过最大重试
-    DEAD --> MANUAL_REQUIRED: Java 持久化人工审核兜底
+    NEW --> PUBLISHING: 领取成功
+    FAILED --> PUBLISHING: 到期重试
+    PUBLISHING --> PUBLISHING: 租约过期后重新领取
+    PUBLISHING --> PUBLISHED: 收到确认并成功回写
+    PUBLISHING --> FAILED: 发送失败或人工转交未落库
+    PUBLISHING --> DEAD: 重试耗尽且人工转交已处理或工单状态已变化
 
     PUBLISHED --> PROCESSING: Redis 幂等认领
     PROCESSING --> COMPLETED: 审核结果成功落库
@@ -442,7 +443,9 @@ stateDiagram-v2
 
 可靠性策略：
 
-- `event_id` 同时作为 Kafka Key、Redis 消费幂等键和 Java `review_request_id`。
+- Kafka 按 `review_request_id` 分区，同一次审核的补证事件有独立的 `event_id`，供消费端去重。
+- `PUBLISHING` 期间，`next_retry_time` 存储数据库 UTC 时间计算的 210 秒租约。等待 Kafka 确认超过 125 秒、工作线程中断或确认后回写失败时保留租约。租约到期才允许重新领取，重投沿用原始事件 ID。投递语义为至少一次。
+- 人工转交与 `DEAD` 在同一事务提交。升级无需修改表结构，多实例应统一切换发布器，回退到旧版前需先让新版处理完在途租约。
 - Redis 使用带 TTL 的 `PROCESSING` 状态和心跳续期；崩溃后允许过期接管。
 - 终态重复事件直接 ACK；仍在处理的重复事件不推进 Offset。
 - Agent 异常先尝试通过 Java 持久化人工审核；只有人工兜底也失败才进入 DLQ。

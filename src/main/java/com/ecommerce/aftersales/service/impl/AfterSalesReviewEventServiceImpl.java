@@ -19,7 +19,9 @@ import org.springframework.jdbc.BadSqlGrammarException;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
@@ -30,6 +32,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 @Slf4j
 @Service
@@ -45,6 +49,7 @@ public class AfterSalesReviewEventServiceImpl implements AfterSalesReviewEventSe
     private final KafkaTemplate<String, String> kafkaTemplate;
     private final AiReviewManualHandoffService aiReviewManualHandoffService;
     private final AgentGatewayMetrics metrics;
+    private final TransactionTemplate transactions;
     private boolean missingOutboxTableLogged;
 
     @Value("${app.after-sales.review-events.topic:" + DEFAULT_TOPIC + "}")
@@ -116,14 +121,17 @@ public class AfterSalesReviewEventServiceImpl implements AfterSalesReviewEventSe
 
     @Override
     @Scheduled(fixedDelayString = "${app.after-sales.review-events.publish-fixed-delay-ms:3000}")
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public void publishPending() {
         List<AfterSalesEventOutbox> events;
         try {
             events = outboxMapper.selectList(
                     new LambdaQueryWrapper<AfterSalesEventOutbox>()
-                            .in(AfterSalesEventOutbox::getStatus, List.of("NEW", "FAILED"))
                             .le(AfterSalesEventOutbox::getRetryCount, maxRetries)
-                            .le(AfterSalesEventOutbox::getNextRetryTime, LocalDateTime.now())
+                            .and(due -> due.in(AfterSalesEventOutbox::getStatus, List.of("NEW", "FAILED"))
+                                    .le(AfterSalesEventOutbox::getNextRetryTime, LocalDateTime.now())
+                                    .or().eq(AfterSalesEventOutbox::getStatus, "PUBLISHING")
+                                    .apply("next_retry_time <= UTC_TIMESTAMP()"))
                             .orderByAsc(AfterSalesEventOutbox::getCreateTime)
                             .last("limit " + Math.max(1, batchSize))
             );
@@ -138,59 +146,92 @@ public class AfterSalesReviewEventServiceImpl implements AfterSalesReviewEventSe
             throw exception;
         }
         for (AfterSalesEventOutbox event : events) {
+            if (Thread.currentThread().isInterrupted()) break;
             publishOne(event);
         }
     }
 
-    @Transactional(rollbackFor = Exception.class)
-    protected void publishOne(AfterSalesEventOutbox event) {
+    void publishOne(AfterSalesEventOutbox event) {
+        LocalDateTime lease = transactions.execute(tx -> {
+            if (outboxMapper.claim(event.getId(), event.getRetryCount(), LocalDateTime.now()) != 1) {
+                return null;
+            }
+            return outboxMapper.leaseUntil(event.getId());
+        });
+        if (lease == null) return;
+
         String previousTraceId = MDC.get(TraceContext.MDC_KEY);
         MDC.put(TraceContext.MDC_KEY, traceIdFromPayload(event.getPayload()));
         try {
-            kafkaTemplate.send(event.getTopic(), reviewRequestIdFromPayload(event), event.getPayload()).get();
+            // Do not hold a database connection while waiting for Kafka.
+            try {
+                kafkaTemplate.send(event.getTopic(), reviewRequestIdFromPayload(event), event.getPayload())
+                        .get(125, TimeUnit.SECONDS);
+            } catch (TimeoutException pending) {
+                // The producer may still deliver this record. Do not retry immediately
+                // or transfer the ticket while the delivery outcome is unknown.
+                log.warn("after_sales_outbox event_id={} transition=ack_pending", event.getEventId());
+                return;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return; // Delivery is unknown. Leave the lease for recovery.
+            } catch (Exception failure) {
+                recordFailure(event, lease, failure);
+                return;
+            }
+
+            // A database error after a broker acknowledgement is not a send failure.
             event.setStatus("PUBLISHED");
             event.setPublishedTime(LocalDateTime.now());
+            event.setNextRetryTime(null);
             event.setLastError(null);
-            outboxMapper.updateById(event);
-            metrics.recordOutboxPublish("published");
-            log.info("after_sales_outbox event_id={} ticket_id={} transition=published failure_class=none",
-                    event.getEventId(), event.getAggregateId());
-        } catch (Exception exception) {
-            int retryCount = event.getRetryCount() == null ? 0 : event.getRetryCount();
-            int nextRetryCount = retryCount + 1;
-            boolean exhausted = nextRetryCount > maxRetries;
-            String failureReason = shortText(exception.getClass().getSimpleName() + ": " + exception.getMessage(), 500);
-            event.setRetryCount(nextRetryCount);
-            event.setStatus(exhausted ? "DEAD" : "FAILED");
-            event.setLastError(failureReason);
-            event.setNextRetryTime(LocalDateTime.now().plusSeconds(Math.min(300, 5L * (retryCount + 1))));
-            if (exhausted) {
-                AiReviewManualHandoffService.ManualHandoffResult handoff = aiReviewManualHandoffService.markManualRequired(
-                        event.getAggregateId(),
-                        reviewRequestIdFromPayload(event),
-                        "AI初审事件投递失败，已转人工审核：" + failureReason,
-                        "OUTBOX_DEAD",
-                        null,
-                        null
-                );
-                if (!handoff.applied() && !handoff.idempotentReplay()
-                        && !"STATUS_CHANGED".equals(handoff.rejectReason())) {
-                    // Do not make a dead event look handled when its business handoff did not persist.
-                    event.setStatus("FAILED");
-                    event.setRetryCount(maxRetries);
-                }
+            if (outboxMapper.finish(event, lease) == 1) {
+                metrics.recordOutboxPublish("published");
+                log.info("after_sales_outbox event_id={} ticket_id={} transition=published failure_class=none",
+                        event.getEventId(), event.getAggregateId());
+            } else {
+                log.warn("after_sales_outbox event_id={} transition=late_ack", event.getEventId());
             }
-            outboxMapper.updateById(event);
-            metrics.recordOutboxPublish(event.getStatus());
-            log.warn("after_sales_outbox event_id={} ticket_id={} transition={} retry_count={} failure_class={}",
-                    event.getEventId(), event.getAggregateId(), event.getStatus().toLowerCase(),
-                    event.getRetryCount(), exception.getClass().getSimpleName());
         } finally {
             if (previousTraceId == null) {
                 MDC.remove(TraceContext.MDC_KEY);
             } else {
                 MDC.put(TraceContext.MDC_KEY, previousTraceId);
             }
+        }
+    }
+
+    private void recordFailure(AfterSalesEventOutbox event, LocalDateTime lease, Exception failure) {
+        int attempts = event.getRetryCount() + 1;
+        boolean exhausted = attempts > maxRetries;
+        String reason = shortText(failure.getClass().getSimpleName() + ": " + failure.getMessage(), 500);
+        event.setRetryCount(attempts);
+        event.setStatus(exhausted ? "DEAD" : "FAILED");
+        event.setLastError(reason);
+        event.setNextRetryTime(LocalDateTime.now().plusSeconds(Math.min(300, 5L * attempts)));
+        Boolean persisted = transactions.execute(tx -> {
+            if (exhausted) {
+                if (outboxMapper.lockOwned(event.getId(), lease) == null) return false;
+                var handoff = aiReviewManualHandoffService.markManualRequired(
+                        event.getAggregateId(), reviewRequestIdFromPayload(event),
+                        "AI初审事件投递失败，已转人工审核：" + reason, "OUTBOX_DEAD", null, null);
+                if (!handoff.applied() && !handoff.idempotentReplay()
+                        && !"STATUS_CHANGED".equals(handoff.rejectReason())) {
+                    event.setStatus("FAILED");
+                    event.setRetryCount(maxRetries);
+                }
+            }
+            if (outboxMapper.finish(event, lease) != 1) {
+                tx.setRollbackOnly();
+                return false;
+            }
+            return true;
+        });
+        if (Boolean.TRUE.equals(persisted)) {
+            metrics.recordOutboxPublish(event.getStatus());
+            log.warn("after_sales_outbox event_id={} ticket_id={} transition={} retry_count={} failure_class={}",
+                    event.getEventId(), event.getAggregateId(), event.getStatus().toLowerCase(),
+                    event.getRetryCount(), failure.getClass().getSimpleName());
         }
     }
 
