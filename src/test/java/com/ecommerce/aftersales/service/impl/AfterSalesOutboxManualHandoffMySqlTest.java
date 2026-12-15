@@ -14,12 +14,13 @@ import com.ecommerce.aftersales.service.AiReviewStatusCacheService;
 import com.ecommerce.aftersales.service.AiReviewUserNotificationService;
 import com.ecommerce.aftersales.service.AgentGatewayMetrics;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -31,9 +32,12 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import javax.sql.DataSource;
 import java.time.LocalDateTime;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -53,8 +57,12 @@ class AfterSalesOutboxManualHandoffMySqlTest {
 
     @BeforeAll
     static void setup() throws Exception {
-        dataSource = new DriverManagerDataSource(
-                MYSQL.getJdbcUrl(), MYSQL.getUsername(), MYSQL.getPassword());
+        initialize(new DriverManagerDataSource(
+                MYSQL.getJdbcUrl(), MYSQL.getUsername(), MYSQL.getPassword()));
+    }
+
+    static void initialize(DataSource source) throws Exception {
+        dataSource = source;
         try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
             statement.execute("""
                     CREATE TABLE after_sales_ticket (
@@ -124,7 +132,7 @@ class AfterSalesOutboxManualHandoffMySqlTest {
         AfterSalesReviewEventServiceImpl reviewEvents = new AfterSalesReviewEventServiceImpl(
                 outboxMapper, new ObjectMapper(), kafkaTemplate,
                 mock(com.ecommerce.aftersales.service.AiReviewManualHandoffService.class),
-                new AgentGatewayMetrics());
+                new AgentGatewayMetrics(), transactions());
         ReflectionTestUtils.setField(reviewEvents, "reviewRequestTopic", "after_sales.review.request");
         AfterSalesTicket ticket = new AfterSalesTicket();
         ticket.setId(300L);
@@ -154,60 +162,169 @@ class AfterSalesOutboxManualHandoffMySqlTest {
         insertTicket(100L, "PENDING_REVIEW");
         AiReviewStatusCacheService cache = mock(AiReviewStatusCacheService.class);
 
-        try (SqlSession session = factory.openSession(true)) {
-            AfterSalesTicketMapper ticketMapper = session.getMapper(AfterSalesTicketMapper.class);
-            TicketLogMapper logMapper = session.getMapper(TicketLogMapper.class);
-            AfterSalesEventOutboxMapper outboxMapper = session.getMapper(AfterSalesEventOutboxMapper.class);
-            AiReviewManualHandoffServiceImpl handoff =
-                    new AiReviewManualHandoffServiceImpl(ticketMapper, logMapper, cache,
-                            mock(AiReviewUserNotificationService.class), new AgentGatewayMetrics());
+        SqlSessionTemplate session = new SqlSessionTemplate(factory);
+        AfterSalesTicketMapper ticketMapper = session.getMapper(AfterSalesTicketMapper.class);
+        TicketLogMapper logMapper = session.getMapper(TicketLogMapper.class);
+        AfterSalesEventOutboxMapper outboxMapper = session.getMapper(AfterSalesEventOutboxMapper.class);
+        AiReviewManualHandoffServiceImpl handoff =
+                new AiReviewManualHandoffServiceImpl(ticketMapper, logMapper, cache,
+                        mock(AiReviewUserNotificationService.class), new AgentGatewayMetrics());
 
-            @SuppressWarnings("unchecked")
-            KafkaTemplate<String, String> kafkaTemplate = mock(KafkaTemplate.class);
-            when(kafkaTemplate.send(anyString(), anyString(), anyString()))
-                    .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("broker unavailable")));
+        @SuppressWarnings("unchecked")
+        KafkaTemplate<String, String> kafkaTemplate = mock(KafkaTemplate.class);
+        when(kafkaTemplate.send(anyString(), anyString(), anyString()))
+                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("broker unavailable")));
 
-            AfterSalesReviewEventServiceImpl service = new AfterSalesReviewEventServiceImpl(
-                    outboxMapper, new ObjectMapper(), kafkaTemplate, handoff, new AgentGatewayMetrics());
-            ReflectionTestUtils.setField(service, "maxRetries", 0);
+        AfterSalesReviewEventServiceImpl service = new AfterSalesReviewEventServiceImpl(
+                outboxMapper, new ObjectMapper(), kafkaTemplate, handoff, new AgentGatewayMetrics(), transactions());
+        ReflectionTestUtils.setField(service, "maxRetries", 0);
 
-            AfterSalesEventOutbox event = new AfterSalesEventOutbox();
-            event.setId(200L);
-            event.setEventId("event-outbox-dead");
-            event.setEventType("AFTER_SALES_REVIEW_REQUESTED");
-            event.setTopic("after_sales.review.request");
-            event.setAggregateType("after_sales_ticket");
-            event.setAggregateId(100L);
-            event.setPayload("{\"review_request_id\":\"review-100\",\"evidence_revision\":0}");
-            event.setStatus("NEW");
-            event.setRetryCount(0);
-            event.setNextRetryTime(LocalDateTime.now());
-            event.setCreateTime(LocalDateTime.now());
-            event.setUpdateTime(LocalDateTime.now());
-            outboxMapper.insert(event);
+        AfterSalesEventOutbox event = new AfterSalesEventOutbox();
+        event.setId(200L);
+        event.setEventId("event-outbox-dead");
+        event.setEventType("AFTER_SALES_REVIEW_REQUESTED");
+        event.setTopic("after_sales.review.request");
+        event.setAggregateType("after_sales_ticket");
+        event.setAggregateId(100L);
+        event.setPayload("{\"review_request_id\":\"review-100\",\"evidence_revision\":0}");
+        event.setStatus("NEW");
+        event.setRetryCount(0);
+        event.setNextRetryTime(LocalDateTime.now().minusSeconds(1));
+        event.setCreateTime(LocalDateTime.now());
+        event.setUpdateTime(LocalDateTime.now());
+        outboxMapper.insert(event);
 
-            service.publishOne(event);
+        service.publishOne(event);
 
-            var ticket = ticketMapper.selectById(100L);
-            var persistedOutbox = outboxMapper.selectById(200L);
-            assertThat(ticket.getStatus()).isEqualTo("PENDING_REVIEW");
-            assertThat(ticket.getAiReviewResult()).isEqualTo("MANUAL_REVIEW_REQUIRED");
-            assertThat(ticket.getManualReviewRequired()).isOne();
-            assertThat(ticket.getAiReviewRequestId()).isEqualTo("review-100");
-            assertThat(persistedOutbox.getStatus()).isEqualTo("DEAD");
-            assertThat(logMapper.selectList(null))
-                    .singleElement()
-                    .satisfies(log -> {
-                        assertThat(log.getTicketId()).isEqualTo(100L);
-                        assertThat(log.getAction()).isEqualTo("AI_REVIEW_MANUAL_OUTBOX_DEAD");
-                    });
-        }
+        var ticket = ticketMapper.selectById(100L);
+        var persistedOutbox = outboxMapper.selectById(200L);
+        assertThat(ticket.getStatus()).isEqualTo("PENDING_REVIEW");
+        assertThat(ticket.getAiReviewResult()).isEqualTo("MANUAL_REVIEW_REQUIRED");
+        assertThat(ticket.getManualReviewRequired()).isOne();
+        assertThat(ticket.getAiReviewRequestId()).isEqualTo("review-100");
+        assertThat(persistedOutbox.getStatus()).isEqualTo("DEAD");
+        assertThat(logMapper.selectList(null))
+                .singleElement()
+                .satisfies(log -> {
+                    assertThat(log.getTicketId()).isEqualTo(100L);
+                    assertThat(log.getAction()).isEqualTo("AI_REVIEW_MANUAL_OUTBOX_DEAD");
+                });
 
         verify(cache).cacheStatus(100L, "MANUAL_REQUIRED");
     }
 
+    private static TransactionTemplate transactions() {
+        return new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+    }
+
+    private AfterSalesEventOutboxMapper pending(long id) {
+        var mapper = new SqlSessionTemplate(factory).getMapper(AfterSalesEventOutboxMapper.class);
+        new JdbcTemplate(dataSource).update("""
+                INSERT INTO after_sales_event_outbox
+                (id, event_id, event_type, topic, aggregate_type, aggregate_id, payload, status, retry_count, next_retry_time)
+                VALUES (?, ?, 'review', 'topic', 'ticket', ?, '{}', 'NEW', 0, '2001-01-01')
+                """, id, "event-" + id, id);
+        return mapper;
+    }
+
+    @Test
+    void concurrentPublishersSendOnceWithoutHoldingATransaction() throws Exception {
+        var mapper = pending(401L);
+        var stale = mapper.selectById(401L);
+        var secondSnapshot = mapper.selectById(401L);
+        @SuppressWarnings("unchecked")
+        KafkaTemplate<String, String> kafka = mock(KafkaTemplate.class);
+        var sending = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(kafka.send("topic", "event-401", "{}")).thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            sending.countDown();
+            assertThat(release.await(8, TimeUnit.SECONDS)).isTrue();
+            return CompletableFuture.completedFuture(null);
+        });
+        var handoff = mock(com.ecommerce.aftersales.service.AiReviewManualHandoffService.class);
+        var first = new AfterSalesReviewEventServiceImpl(mapper, new ObjectMapper(), kafka,
+                handoff, new AgentGatewayMetrics(), transactions());
+        var other = new AfterSalesReviewEventServiceImpl(mapper, new ObjectMapper(), kafka,
+                handoff, new AgentGatewayMetrics(), transactions());
+        var publishing = CompletableFuture.runAsync(() -> first.publishOne(stale));
+        try {
+            assertThat(sending.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(mapper.selectById(401L).getStatus()).isEqualTo("PUBLISHING");
+            other.publishOne(secondSnapshot);
+            other.publishPending();
+        } finally {
+            release.countDown();
+        }
+        publishing.get(5, TimeUnit.SECONDS);
+        verify(kafka).send("topic", "event-401", "{}");
+        assertThat(mapper.selectById(401L).getStatus()).isEqualTo("PUBLISHED");
+    }
+
+    @Test
+    void expiredLeaseIsRecoveredAndLateOwnerCannotWrite() {
+        var mapper = pending(402L);
+        new JdbcTemplate(dataSource).update("""
+                UPDATE after_sales_event_outbox SET status='PUBLISHING',
+                next_retry_time=UTC_TIMESTAMP() - INTERVAL 1 SECOND WHERE id=402
+                """);
+        var expired = mapper.selectById(402L);
+        var previous = expired.getNextRetryTime();
+        assertThat(mapper.claim(402L, 0, LocalDateTime.now())).isOne();
+        var current = mapper.leaseUntil(402L);
+        expired.setStatus("DEAD");
+        assertThat(mapper.finish(expired, previous)).isZero();
+        assertThat(mapper.lockOwned(402L, previous)).isNull();
+        assertThat(mapper.leaseUntil(402L)).isEqualTo(current);
+        expired.setStatus("PUBLISHED");
+        assertThat(mapper.finish(expired, current)).isOne();
+    }
+
+    @Test
+    void schedulerRecoversExpiredClaimAndClearsStaleErrors() {
+        var mapper = pending(404L);
+        new JdbcTemplate(dataSource).update("""
+                UPDATE after_sales_event_outbox SET status='PUBLISHING', last_error='old failure',
+                next_retry_time=UTC_TIMESTAMP() - INTERVAL 1 SECOND WHERE id=404
+                """);
+        @SuppressWarnings("unchecked")
+        KafkaTemplate<String, String> kafka = mock(KafkaTemplate.class);
+        when(kafka.send("topic", "event-404", "{}")).thenReturn(CompletableFuture.completedFuture(null));
+        var service = new AfterSalesReviewEventServiceImpl(mapper, new ObjectMapper(), kafka,
+                mock(com.ecommerce.aftersales.service.AiReviewManualHandoffService.class),
+                new AgentGatewayMetrics(), transactions());
+        service.publishPending();
+        var saved = mapper.selectById(404L);
+        assertThat(saved.getStatus()).isEqualTo("PUBLISHED");
+        assertThat(saved.getLastError()).isNull();
+        assertThat(saved.getNextRetryTime()).isNull();
+        verify(kafka).send("topic", "event-404", "{}");
+    }
+
+    @Test
+    void failedHandoffRollsBackBusinessChangeWhileClaimRemainsRecoverable() throws Exception {
+        insertTicket(403L, "PENDING_REVIEW");
+        var mapper = pending(403L);
+        @SuppressWarnings("unchecked")
+        KafkaTemplate<String, String> kafka = mock(KafkaTemplate.class);
+        when(kafka.send(anyString(), anyString(), anyString()))
+                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("offline")));
+        var handoff = mock(com.ecommerce.aftersales.service.AiReviewManualHandoffService.class);
+        when(handoff.markManualRequired(any(), anyString(), anyString(), anyString(), any(), any()))
+                .thenAnswer(call -> {
+                    new JdbcTemplate(dataSource).update("UPDATE after_sales_ticket SET manual_review_required=1 WHERE id=403");
+                    throw new IllegalStateException("audit write failed");
+                });
+        var service = new AfterSalesReviewEventServiceImpl(mapper, new ObjectMapper(), kafka,
+                handoff, new AgentGatewayMetrics(), transactions());
+        assertThatThrownBy(() -> service.publishOne(mapper.selectById(403L))).hasMessage("audit write failed");
+        assertThat(new JdbcTemplate(dataSource).queryForObject(
+                "SELECT manual_review_required FROM after_sales_ticket WHERE id=403", Integer.class)).isZero();
+        assertThat(mapper.selectById(403L).getStatus()).isEqualTo("PUBLISHING");
+    }
+
     private static void insertTicket(long id, String status) throws Exception {
-        try (var connection = MYSQL.createConnection("");
+        try (var connection = dataSource.getConnection();
              var statement = connection.prepareStatement("""
                      INSERT INTO after_sales_ticket
                        (id, ticket_no, order_id, order_no, user_id, reason, status,
